@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import re
+import traceback
 from datetime import datetime
 
 # Attempt to import ComfyUI's folder_paths; provide a lightweight fallback stub when
@@ -95,6 +96,56 @@ _DEBUG_VERBOSE = os.environ.get("METADATA_DEBUG", "0") not in (
 _RULES_VERSION_WARNING_EMITTED = False
 _REFRESH_RULES_WORKFLOW = "example_workflows/refresh-rules.json"
 
+# Map your internal IFD keys to piexif's TAGS group names
+tags_group_map = {
+    "0th": "Image",
+    "1st": "Image",
+    "Exif": "Exif",
+    "GPS": "GPS",
+    "Interop": "Interop"
+}
+
+def _cast_exif_value(value, name, expected_type):
+    """Casts a generic value to the strict type required by the EXIF standard."""
+    def decom(a):
+        return a.replace(" ","").replace("(","").replace(")","")
+    
+    def gps_decom(a):
+        b = a.replace("(","").replace(")","").split(",")
+        return tuple((int(c) for c in b))
+    
+    try:
+        if expected_type == 2: # ASCII
+            return str(value).encode('utf-8')
+        elif expected_type in (3, 4, 9): # SHORT, LONG, SLONG
+            return int(float(value)) # Handles string floats like "400.0" safely
+        elif expected_type in (5, 10): # RATIONAL, SRATIONAL
+            parts = value.split(",")
+            if len(parts) == 2:
+                # Single tuple
+                return tuple(int(decom(x)) for x in parts)
+            if len(parts) > 2:
+                parts = value.replace(" ","").split("),(")
+                # GPS Lat / Long
+                return [gps_decom(x) for x in parts]
+            elif isinstance(value, str) and "/" in value:
+                num, den = value.split("/")
+                return (int(decom(num)), int(decom(den)))
+            else:
+                # Fallback: multiply float by 1000 to retain precision (e.g. F-number 1.8 -> 1800/1000)
+                return (int(float(value) * 1000), 1000)
+        elif expected_type in (1, 7): # BYTE, UNDEFINED
+            if name in ('XPTitle', 'XPComment', 'XPAuthor', 'XPKeywords', 'XPSubject'):
+                # return the unicode string
+                return value.encode('utf-16')
+            elif isinstance(value, str):
+                return value.encode('utf-8')
+            return bytes(value)
+    except Exception as e:
+        logger.warning(f"[MetaDataUniversal] Type cast warning: could not cast {value} to type {expected_type}: {e}")
+    
+    # Return original as fallback if casting fails
+    return value
 
 def _maybe_warn_outdated_rules() -> None:
     """Warns the user if their metadata rules are outdated.
@@ -295,7 +346,8 @@ class SaveImageWithMetaDataUniversal:
                     "EXTRA_METADATA",
                     {
                         "tooltip": (
-                            "Additional metadata key-value pairs from the Create Extra MetaData node to include in " "the saved image."
+                            "Additional metadata key-value pairs from the Create Extra MetaData node to include in " 
+                            "the saved image. If given pure Exif tags, will save as true exif tags rather than metadata."
                         )
                     },
                 ),
@@ -530,15 +582,19 @@ class SaveImageWithMetaDataUniversal:
         # The tracking and re-insertion of this key happens below, after collecting the new extra metadata keys.
         pnginfo_dict_src.pop("__extra_metadata_keys", None)
         extra_metadata_keys: list[str] = []
+        extra_exif_data = dict()
         for k, v in extra_metadata.items():
             # Convert key to string first so that falsy non-string keys like 0 become valid strings.
             key = str(k) if k is not None else ""
-            # Skip empty keys or None/empty-string values; falsy values like 0, False, or []
-            # are converted to their string representations ("0", "False", "[]").
-            if not key or v is None or v == "":
-                continue
-            pnginfo_dict_src[key] = str(v)
-            extra_metadata_keys.append(key)
+            if "Exif." in key[:5]:
+                extra_exif_data[k] = v
+            else:
+                # Skip empty keys or None/empty-string values; falsy values like 0, False, or []
+                # are converted to their string representations ("0", "False", "[]").
+                if not key or v is None or v == "":
+                    continue
+                pnginfo_dict_src[key] = v
+                extra_metadata_keys.append(key)
         if extra_metadata_keys:
             pnginfo_dict_src["__extra_metadata_keys"] = extra_metadata_keys
 
@@ -579,6 +635,8 @@ class SaveImageWithMetaDataUniversal:
 
             metadata = None
             parameters = ""
+            # metadata is just used for saving PNG files
+            # Otherwise, we use parameters for jpeg and webp
             if not args.disable_metadata:
                 metadata = PngInfo()
                 parameters = Capture.gen_parameters_str(
@@ -622,11 +680,86 @@ class SaveImageWithMetaDataUniversal:
             output_filename = base_filename + "." + file_format
             file_path = os.path.join(full_output_folder, output_filename)
 
+            # insert actual exif keys rather than labeled metadata
+            try:
+                exif_dictionary = piexif.load(img.info.get("exif", b""))
+            except Exception:
+                exif_dictionary = {"0th": {}, "Exif": {}, "GPS": {}, "Interop": {}, "1st": {}}
+
+            logger.info(f"[SaveImageWithMetaData] Adding Pure Exif Data") 
+            for k,v in extra_exif_data.items():
+                parts = k.split('.')
+                if len(parts) != 3:
+                    logger.warning(f"[SaveImageWithMetaData] Malformed EXIF key format \"{k}\". Expected format 'prefix.IFD.Tag'.")
+                    continue
+                
+                tag1, tag2 = parts[1], parts[2]
+                
+                try:
+                    if tag1 == "Image" or tag1 == "0th":
+                        tag_id = getattr(piexif.ImageIFD, tag2)
+                        ifd_key = "0th"
+                    elif tag1 == "Exif":
+                        tag_id = getattr(piexif.ExifIFD, tag2)
+                        ifd_key = "Exif"
+                    elif tag1 == "GPS":
+                        tag_id = getattr(piexif.GPSIFD, tag2)
+                        ifd_key = "GPS"
+                    elif tag1 in ("Interop", "InteropIFD"):
+                        tag_id = getattr(piexif.InteropIFD, tag2)
+                        ifd_key = "Interop"
+                    elif tag1 == "1st":
+                        tag_id = getattr(piexif.ImageIFD, tag2)
+                        ifd_key = "1st" 
+                    else:
+                        logger.warning(f"[SaveImageWithMetaData] Got unknown tag \"{tag1}\" in Exif \"{k} = {v}\"") 
+                        continue 
+        
+                    print(f"USING >>> exif_dictionary[{ifd_key}][{tag_id}]", flush=True)
+        
+                    group_name = tags_group_map.get(ifd_key)
+                    # get(group_name, {}) returns an empty dict if group_name not in TAGS
+                    tag_info = piexif.TAGS.get(group_name, {}).get(tag_id) # Gets both name and type
+                    
+                    print(f"USING >>> group_name {group_name} tag_info {tag_info} ", flush=True)
+                    
+                    # Figure out what type exif expects and then try to cast to it. 
+                    if tag_info:
+                        expected_type = tag_info.get("type")
+                        final_value = _cast_exif_value(v, tag_info['name'], expected_type)
+                    else:
+                        # If it's a custom or undocumented tag, default to byte encoding
+                        logger.warning(f"[SaveImageWithMetaData] Tag {tag_id} not found in piexif.TAGS. Defaulting to ASCII bytes.")
+                        final_value = str(v).encode('utf-8')
+                    
+                    print(f"ADDING >>> exif_dictionary[{ifd_key}][{tag_id}] = {final_value}", flush=True)
+                    
+                    exif_dictionary[ifd_key][tag_id] = final_value
+        
+                except AttributeError:
+                    logger.error(f"[SaveImageWithMetaData] Unknown tag name \"{tag2}\" in \"{k}\".")
+                except Exception as e:
+                    logger.error(f"[SaveImageWithMetaData] Cannot process Exif tag \"{k} = {v}\" due to exception: {e}")
+                    traceback.print_exc()
+            
+            # Add date/time if the user did not already do so
+            if not piexif.ExifIFD.DateTimeOriginal in exif_dictionary["Exif"]:
+                current_time_str = datetime.now().strftime("%Y:%m:%d %H:%M:%S")
+                exif_dictionary["Exif"][piexif.ExifIFD.DateTimeOriginal] = current_time_str.encode('utf-8') 
+            
+            try:
+                # encode the actual exif data for the image
+                exif_bytes_encoded = piexif.dump(exif_dictionary)
+            except ValueError as e:
+                logger.error(f"[SaveImageWithMetaData] piexif.dump failed, likely due to mismatched tag data types: {e}")
+                exif_bytes_encoded = img.info.get("exif", b"") # Fallback to original empty dict
+  
             if file_format == "png":
                 # PNG: embed via PNGInfo
                 img.save(
                     file_path,
                     pnginfo=metadata,
+                    exif=exif_bytes_encoded,
                     compress_level=self.compress_level,
                 )
             else:
@@ -648,16 +781,24 @@ class SaveImageWithMetaDataUniversal:
                                 zeroth_ifd[piexif.ImageIFD.Make - tag_index] = (
                                     f"{k}:{json.dumps(v, separators=(',', ':'))}".encode()
                                 )
+                    # Squish everything into UserComments, encode and add as a single item in 
+                    # exif_ifd
                     if parameters:
                         exif_ifd[piexif.ExifIFD.UserComment] = piexif.helper.UserComment.dump(
                             parameters,
                             encoding="unicode",
                         )
+                    # Push both zeroth_idf and exif_idf (parameters) into a bytes dictionary
                     if zeroth_ifd or exif_ifd:
                         exif_dict = {"0th": zeroth_ifd, "Exif": exif_ifd}
-                        exif_bytes = piexif.dump(exif_dict)
+                        _exif_dictionary = exif_dictionary
+                        _exif_dictionary["0th"] = exif_dict["0th"] | exif_dictionary["0th"]
+                        _exif_dictionary["Exif"] = exif_dict["Exif"] | exif_dictionary["Exif"]
+                        exif_bytes = piexif.dump(_exif_dictionary) 
                 except (KeyError, ValueError, OSError, TypeError) as e:
-                    logger.warning("Failed preparing EXIF for %s: %s", file_format, e)
+                    logger.warning("[SaveImageWithMetaData] Failed preparing EXIF for %s: %s", file_format, e)
+                    # Go ahead and encode the pure user exif keys
+                    exif_bytes = exif_bytes_encoded
 
                 save_kwargs = {
                     "optimize": True,
@@ -675,6 +816,7 @@ class SaveImageWithMetaDataUniversal:
                             os.environ.get("METADATA_JPEG_EXIF_SEGMENT_LIMIT", "65500")
                         )  # soft technical ceiling
                     except Exception:
+                        logger.info(f"[SaveImageWithMetaData] could not get segment limit from OS, setting to 64k")
                         segment_limit = 65500
                     # Clamp segment limit to sane range (50KB .. 65533)
                     if segment_limit < 50000:
@@ -684,6 +826,7 @@ class SaveImageWithMetaDataUniversal:
                     try:
                         user_limit = int(max_jpeg_exif_kb)
                     except Exception:
+                        logger.info(f"[SaveImageWithMetaData] could not get user limit from OS, setting to 60kb")
                         user_limit = 60
                     # Clamp user input to sane bounds with optional env override.
                     # Default hard ceiling stays at 256KB to preserve broad decoder compatibility.
@@ -691,6 +834,7 @@ class SaveImageWithMetaDataUniversal:
                     try:
                         hard_max_env = int(os.environ.get("METADATA_JPEG_EXIF_HARD_MAX_KB", "256"))
                     except Exception:
+                        logger.info(f"[SaveImageWithMetaData] could not get hard limit from OS, setting to 256k")
                         hard_max_env = 256
                     # Enforce an absolute safety cap to avoid pathological multi-MB EXIF blocks
                     if hard_max_env < 64:
@@ -717,12 +861,15 @@ class SaveImageWithMetaDataUniversal:
                             minimal_exif_full = None
                             if parameters:
                                 uc_full = piexif.helper.UserComment.dump(parameters, encoding="unicode")
-                                minimal_exif_full = piexif.dump(
+                                _exif_dictionary = exif_dictionary
+                                _exif_dictionary["Exif"] = {piexif.ExifIFD.UserComment: uc_trim} | exif_dictionary["Exif"]
+                                minimal_exif_full = piexif.dump(_exif_dictionary)
+                                """
                                     {
-                                        "0th": {},
-                                        "Exif": {piexif.ExifIFD.UserComment: uc_full},
+                                        "0th": {} | exif_dictionary["0th"],
+                                        "Exif": {piexif.ExifIFD.UserComment: uc_trim} | exif_dictionary["Exif"],
                                     }
-                                )
+                                """
                             if minimal_exif_full and len(minimal_exif_full) <= max_exif:
                                 save_kwargs["exif"] = minimal_exif_full
                                 fallback_stage = "reduced-exif"
@@ -733,12 +880,15 @@ class SaveImageWithMetaDataUniversal:
                                 )
                                 if trimmed_parameters and trimmed_parameters != parameters:
                                     uc_trim = piexif.helper.UserComment.dump(trimmed_parameters, encoding="unicode")
-                                    minimal_exif_trim = piexif.dump(
+                                    _exif_dictionary = exif_dictionary
+                                    _exif_dictionary["Exif"] = {piexif.ExifIFD.UserComment: uc_trim} | exif_dictionary["Exif"]
+                                    minimal_exif_trim = piexif.dump(_exif_dictionary)
+                                    """
                                         {
-                                            "0th": {},
-                                            "Exif": {piexif.ExifIFD.UserComment: uc_trim},
+                                            "0th": {} | exif_dictionary["0th"],
+                                            "Exif": {piexif.ExifIFD.UserComment: uc_trim} | exif_dictionary["Exif"],
                                         }
-                                    )
+                                    """
                                     if len(minimal_exif_trim) <= max_exif:
                                         parameters = trimmed_parameters
                                         save_kwargs["exif"] = minimal_exif_trim
@@ -764,10 +914,15 @@ class SaveImageWithMetaDataUniversal:
                             exif_bytes = None
                             fallback_stage = "com-marker"
                     else:
+                        # Not over size limit, get exif field as exif_bytes
                         save_kwargs["exif"] = exif_bytes
+
+                if not "exif" in save_kwargs:
+                    save_kwargs["exif"] = exif_bytes_encoded
 
                 # Attempt initial save; catch Pillow EXIF size error and retry with fallback.
                 try:
+                    # Add back in the pure user efif tags
                     img.save(file_path, **save_kwargs)
                     if file_format in {"jpeg", "jpg"} and _DEBUG_VERBOSE:
                         logger.debug(
@@ -787,7 +942,8 @@ class SaveImageWithMetaDataUniversal:
                         if fallback_stage == "none":
                             fallback_stage = "reduced-exif"
                         # Retry minimal save (no EXIF) – parameters will be written via COM path below
-                        img.save(file_path, optimize=True, quality=quality)
+                        # The pure user exif tags are unlikely to go over the limit by themselves
+                        img.save(file_path, exif=exif_bytes_encoded, optimize=True, quality=quality)
                     else:
                         raise
 
@@ -806,6 +962,7 @@ class SaveImageWithMetaDataUniversal:
                                 file_path,
                                 optimize=True,
                                 quality=quality,
+                                exif=exif_bytes_encoded,
                                 comment=parameters.encode("utf-8", "ignore")[:60000],  # ensure within marker limits
                             )
                     except (OSError, ValueError) as e:
@@ -827,7 +984,12 @@ class SaveImageWithMetaDataUniversal:
                                 parameters = parameters.rstrip("\n")
                             parameters = parameters + f", Metadata Fallback: {fallback_stage}"
                         uc_final = piexif.helper.UserComment.dump(parameters, encoding="unicode")
-                        final_exif = piexif.dump({"0th": {}, "Exif": {piexif.ExifIFD.UserComment: uc_final}})
+                        
+                        _exif_dictionary["0th"] = exif_dictionary["0th"]
+                        _exif_dictionary["Exif"] = exif_dict["Exif"] | {piexif.ExifIFD.UserComment: uc_final}
+                        
+                        #final_exif = piexif.dump({"0th": {}, "Exif": {piexif.ExifIFD.UserComment: uc_final}})
+                        final_exif = piexif.dump(_exif_dictionary)
                         piexif.insert(final_exif, file_path)
                     except (OSError, ValueError, KeyError, TypeError):
                         # Non-fatal: failed to write fallback EXIF metadata. Image is still saved.
@@ -977,7 +1139,7 @@ class SaveImageWithMetaDataUniversal:
                 inputs_before_this_node,
                 save_civitai_sampler,
             )
-
+        
         # get inputs before sampler node
         trace_tree_from_sampler_node = Trace.trace(sampler_node_id, hook.current_prompt)
         inputs_before_sampler_node = Trace.filter_inputs_by_trace_tree(inputs, trace_tree_from_sampler_node)
